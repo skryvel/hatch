@@ -1363,8 +1363,24 @@ user = "<your user key>"
 ```
 
 Any other field Pushover takes, `priority` or `sound`, goes in the same table.
-The body reaches `curl` on its stdin and never in its arguments, which every
-process on the machine can read while it runs.
+
+A Pushover webhook needs no keys in the config, because its URL is the
+credential. Create one on the Pushover dashboard under *Your Webhooks*, with
+`{{title}}` as its Title Selector and `{{message}}` as its Body Selector, and
+give hatch its URL. **`notify_json`** sends the title and the message as a JSON
+object, which is what a webhook reads:
+
+```toml
+notify_url = "<the webhook's URL>"
+notify_json = true
+```
+
+Fields in `[notify_form]` go into the same object, as strings.
+
+Neither the body nor the URL is in `curl`'s arguments, which every process on
+the machine can read while it runs. The body goes on its stdin. The URL goes in
+its environment, which only your own user can read, and `curl` reads it back
+with `--variable`, so `curl` 8.3 or later is needed.
 
 **`tools = "batch"`** offers `batch` and nothing else. The two tools overlap
 rather than divide the work — `run_command` is a batch of exactly one command,
@@ -1420,6 +1436,7 @@ enforces. `hatch serve` prints that sum on startup — 1500 s with the defaults,
 | `sound` | `afplay …` on macOS, `paplay …` on Linux, `[]` elsewhere | Played when a window opens, as argv. Off until the box is ticked |
 | `notify_url` | `""` | Where a window still waiting at half of `timeout_secs` POSTs a short message, through `curl`: an `https://ntfy.sh/<topic>` puts it on a phone. Empty sends nothing |
 | `notify_form` | `{}` | Form fields posted with the message instead of a plain body: Pushover's `token` and `user` |
+| `notify_json` | `false` | Post `title`, `message` and the `notify_form` fields as a JSON object: what a Pushover webhook reads |
 | `tools` | `both` | Which tools an agent is offered: `both`, or `batch` alone |
 | `denylist_extra` | `[]` | Extra paths a file write must refuse |
 | `font_size` | `16` | Point size, clamped to 8–48 |

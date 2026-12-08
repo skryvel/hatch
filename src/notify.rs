@@ -9,17 +9,23 @@
 //! that a reader who gets it has as long to come back as the window has
 //! already waited.
 //!
-//! # Two shapes of POST
+//! # Three shapes of POST
 //!
 //! ntfy reads the body as the message, so with nothing else configured the
-//! body is the message. Pushover, and Gotify, read form fields, and want
-//! credentials among them: Pushover's `token` and `user`. So `notify_form`
-//! is a table of fields, and when it has any the body is those fields
-//! form-encoded with `title` and `message` added. See [`body`].
+//! body is the message. Pushover's message API, and Gotify, read form fields,
+//! and want credentials among them: Pushover's `token` and `user`. So
+//! `notify_form` is a table of fields, and when it has any the body is those
+//! fields form-encoded with `title` and `message` added. A Pushover webhook
+//! reads JSON, and its URL is its only credential: with `notify_json` the
+//! same fields are a JSON object instead. See [`Shape`] and [`body`].
 //!
-//! The body reaches curl on its stdin, never in its arguments. Arguments are
+//! Neither the URL nor the body is in curl's arguments. Arguments are
 //! readable by every process on the machine for as long as curl runs, and a
-//! Pushover token is a credential.
+//! Pushover token is a credential, as is a webhook's URL or the topic in an
+//! ntfy.sh one. The body goes on curl's stdin. The URL goes in its
+//! environment, which only the same user can read, as they can the config
+//! file it came from, and curl puts it back with `--variable`. That needs
+//! curl 8.3 or later.
 //!
 //! # Why curl and not an HTTP client
 //!
@@ -81,16 +87,36 @@ pub fn host() -> String {
         .unwrap_or_else(|| "this machine".to_string())
 }
 
-/// What is posted: the message itself, or with `form` the form's fields and
-/// the message, form-encoded.
+/// How the message is put in the body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// The message is the whole body, and the title is ntfy's `Title` header.
+    Plain,
+    /// `notify_form`'s fields, a title and the message, form-encoded.
+    Form,
+    /// The same fields as a JSON object of strings, for a Pushover webhook.
+    Json,
+}
+
+impl Shape {
+    /// What `notify_form` and `notify_json` ask for. JSON wins, so that a
+    /// form's fields can be sent as JSON too.
+    pub fn of(form: &BTreeMap<String, String>, json: bool) -> Shape {
+        match (json, form.is_empty()) {
+            (true, _) => Shape::Json,
+            (false, true) => Shape::Plain,
+            (false, false) => Shape::Form,
+        }
+    }
+}
+
+/// What is posted: the message itself, or the form's fields and the message,
+/// form-encoded or as JSON.
 ///
 /// A `message` field in the form is left out, because the message is what
 /// this is for. A `title` field is kept, and `hatch` is the title when there
 /// is none.
-pub fn body(message: &str, form: &BTreeMap<String, String>) -> String {
-    if form.is_empty() {
-        return message.to_string();
-    }
+pub fn body(message: &str, form: &BTreeMap<String, String>, shape: Shape) -> String {
     let mut fields: Vec<(&str, &str)> = form
         .iter()
         .filter(|(name, _)| name.as_str() != "message")
@@ -100,11 +126,21 @@ pub fn body(message: &str, form: &BTreeMap<String, String>) -> String {
         fields.push(("title", "hatch"));
     }
     fields.push(("message", message));
-    fields
-        .iter()
-        .map(|(name, value)| format!("{}={}", encoded(name), encoded(value)))
-        .collect::<Vec<_>>()
-        .join("&")
+    match shape {
+        Shape::Plain => message.to_string(),
+        Shape::Form => fields
+            .iter()
+            .map(|(name, value)| format!("{}={}", encoded(name), encoded(value)))
+            .collect::<Vec<_>>()
+            .join("&"),
+        Shape::Json => {
+            let object: serde_json::Map<String, serde_json::Value> = fields
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value.into()))
+                .collect();
+            serde_json::Value::Object(object).to_string()
+        }
+    }
 }
 
 /// `text` percent-encoded for a form: every byte but the unreserved ones.
@@ -121,31 +157,41 @@ fn encoded(text: &str) -> String {
     out
 }
 
-/// The arguments that POST curl's stdin to `url`.
+/// The environment variable that carries the URL to curl.
+pub const URL_VARIABLE: &str = "HATCH_NOTIFY_URL";
+
+/// The arguments that POST curl's stdin to the URL in [`URL_VARIABLE`].
 ///
 /// `--data-binary @-` sends stdin as it is. `--proto` keeps the URL, and any
 /// redirect it answers with, to HTTP and HTTPS: curl also speaks `file://`
-/// and a dozen others. The URL goes after `--url`, so nothing in it is read
-/// as an option. A plain body gets its title as ntfy's header; a form carries
-/// its own.
-pub fn argv(url: &str, form: bool) -> Vec<String> {
+/// and a dozen others. The URL is not here: `--variable` reads it from the
+/// environment and `--expand-url` gives it to `--url`, so nothing in it is
+/// read as an option and no other user sees it. A plain body gets its title
+/// as ntfy's header; a form and a JSON object carry their own.
+pub fn argv(shape: Shape) -> Vec<String> {
     let max = MAX_SECS.to_string();
+    let variable = format!("%{URL_VARIABLE}");
+    let url = format!("{{{{{URL_VARIABLE}}}}}");
     let mut argv = vec![
         "--silent", "--show-error", "--fail", "--max-time", &max, "--proto", "=http,https",
         "--proto-redir", "=http,https", "--data-binary", "@-",
     ];
-    if !form {
-        argv.extend(["--header", "Title: hatch"]);
+    match shape {
+        Shape::Plain => argv.extend(["--header", "Title: hatch"]),
+        Shape::Form => {}
+        Shape::Json => argv.extend(["--header", "Content-Type: application/json"]),
     }
-    argv.extend(["--url", url]);
+    argv.extend(["--variable", &variable, "--expand-url", &url]);
     argv.into_iter().map(str::to_string).collect()
 }
 
-/// Send `message` to `url`, as `form` says, and log what went wrong if
-/// anything did.
-pub async fn send(url: String, form: BTreeMap<String, String>, message: String) {
+/// Send `message` to `url`, in the `shape` the form and `json` make, and log
+/// what went wrong if anything did.
+pub async fn send(url: String, form: BTreeMap<String, String>, json: bool, message: String) {
+    let shape = Shape::of(&form, json);
     let spawned = tokio::process::Command::new(PROGRAM)
-        .args(argv(&url, !form.is_empty()))
+        .args(argv(shape))
+        .env(URL_VARIABLE, &url)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -160,7 +206,7 @@ pub async fn send(url: String, form: BTreeMap<String, String>, message: String) 
     if let Some(mut stdin) = child.stdin.take() {
         // Dropped at the end of this block, which is the end of the body. A
         // curl that exits without reading it says why below.
-        let _ = stdin.write_all(body(&message, &form).as_bytes()).await;
+        let _ = stdin.write_all(body(&message, &form, shape).as_bytes()).await;
     }
     match child.wait_with_output().await {
         Ok(out) if out.status.success() => {}
@@ -195,21 +241,51 @@ mod tests {
     }
 
     #[test]
-    fn the_url_cannot_be_read_as_an_option_and_the_body_comes_from_stdin() {
-        for form in [false, true] {
-            let argv = argv("-K/etc/passwd", form);
+    fn the_url_comes_from_the_environment_and_the_body_from_stdin() {
+        for shape in [Shape::Plain, Shape::Form, Shape::Json] {
+            let argv = argv(shape);
             let at = |flag: &str| argv.iter().position(|arg| arg == flag).expect(flag);
-            assert_eq!(argv[at("--url") + 1], "-K/etc/passwd");
+            assert_eq!(argv[at("--variable") + 1], "%HATCH_NOTIFY_URL");
+            assert_eq!(argv[at("--expand-url") + 1], "{{HATCH_NOTIFY_URL}}");
+            assert!(!argv.iter().any(|arg| arg == "--url"), "{argv:?}");
             assert_eq!(argv[at("--data-binary") + 1], "@-");
             assert_eq!(argv[at("--proto") + 1], "=http,https");
             assert_eq!(argv[at("--proto-redir") + 1], "=http,https");
-            assert_eq!(argv.contains(&"Title: hatch".to_string()), !form, "{argv:?}");
+            let has = |header: &str| argv.iter().any(|arg| arg == header);
+            assert_eq!(has("Title: hatch"), shape == Shape::Plain, "{argv:?}");
+            assert_eq!(has("Content-Type: application/json"), shape == Shape::Json, "{argv:?}");
         }
     }
 
     #[test]
+    fn json_is_asked_for_and_a_form_is_what_its_table_makes() {
+        let form = BTreeMap::from([("user".to_string(), "u1".to_string())]);
+        assert_eq!(Shape::of(&BTreeMap::new(), false), Shape::Plain);
+        assert_eq!(Shape::of(&form, false), Shape::Form);
+        assert_eq!(Shape::of(&BTreeMap::new(), true), Shape::Json);
+        assert_eq!(Shape::of(&form, true), Shape::Json);
+    }
+
+    #[test]
     fn a_plain_body_is_the_message() {
-        assert_eq!(body("Window 1 is waiting.", &BTreeMap::new()), "Window 1 is waiting.");
+        let body = body("Window 1 is waiting.", &BTreeMap::new(), Shape::Plain);
+        assert_eq!(body, "Window 1 is waiting.");
+    }
+
+    #[test]
+    fn a_json_body_is_the_same_fields_as_strings() {
+        let parsed = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap();
+        let said = "Window 1 on \"desk\": é.";
+        let alone = parsed(body(said, &BTreeMap::new(), Shape::Json));
+        assert_eq!(alone, serde_json::json!({ "title": "hatch", "message": said }));
+        let form = BTreeMap::from([
+            ("message".to_string(), "not this".to_string()),
+            ("priority".to_string(), "1".to_string()),
+            ("title".to_string(), "desk".to_string()),
+        ]);
+        let fields = parsed(body("this", &form, Shape::Json));
+        let wanted = serde_json::json!({ "priority": "1", "title": "desk", "message": "this" });
+        assert_eq!(fields, wanted);
     }
 
     #[test]
@@ -220,7 +296,7 @@ mod tests {
             ("user".to_string(), "u1".to_string()),
         ]);
         assert_eq!(
-            body("Window 1 on desk: é.", &form),
+            body("Window 1 on desk: é.", &form, Shape::Form),
             "token=a%26b%3Dc&user=u1&title=hatch&message=Window%201%20on%20desk%3A%20%C3%A9."
         );
         // A title of its own is kept; a message of its own is not.
@@ -228,6 +304,6 @@ mod tests {
             ("message".to_string(), "not this".to_string()),
             ("title".to_string(), "desk".to_string()),
         ]);
-        assert_eq!(body("this", &form), "title=desk&message=this");
+        assert_eq!(body("this", &form, Shape::Form), "title=desk&message=this");
     }
 }

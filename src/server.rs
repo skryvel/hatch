@@ -2205,12 +2205,13 @@ impl Daemon {
         let nudge = (!self.config.notify_url.is_empty()).then(|| {
             let url = self.config.notify_url.clone();
             let form = self.config.notify_form.clone();
+            let json = self.config.notify_json;
             let left = window - crate::notify::after(window);
             let at = expires_at - left;
             let message = crate::notify::message(&crate::notify::host(), number, left);
             tokio::spawn(async move {
                 tokio::time::sleep_until(at).await;
-                tokio::spawn(crate::notify::send(url, form, message));
+                tokio::spawn(crate::notify::send(url, form, json, message));
             })
         });
 
@@ -6466,8 +6467,9 @@ later"), "");
                     tokio::time::timeout(wait, listener.accept()).await.ok()?.ok()?;
                 let mut request = Vec::new();
                 let mut buf = [0u8; 4096];
-                // Until the body is in: the message ends in a full stop.
-                while !request.ends_with(b".") {
+                // Until the body is in: the message ends in a full stop, and
+                // a JSON body in the brace that closes its object.
+                while !request.ends_with(b".") && !request.ends_with(b"}") {
                     let read = tokio::time::timeout(wait, stream.read(&mut buf)).await.ok()?.ok()?;
                     if read == 0 {
                         break;
@@ -6522,6 +6524,29 @@ later"), "");
             let fields = "token=app-token&user=user-key&title=hatch&message=Window%20";
             assert!(body.starts_with(fields), "{body}");
             assert!(body.ends_with("%201%20second%20left%20to%20decide."), "{body}");
+        }
+
+        #[tokio::test]
+        async fn notify_json_posts_the_title_and_message_as_a_json_object() {
+            // A Pushover webhook's shape: the URL is the credential, and it
+            // reaches curl through its environment, not its arguments.
+            let (url, got) = a_listener(Duration::from_secs(10)).await;
+            let harness = Harness::configured(vec![Reply::silent()], |config| {
+                config.timeout_secs = 2;
+                config.notify_url = url;
+                config.notify_json = true;
+            });
+            within(harness.daemon.run_command(run_of("true"), Caller::quiet())).await;
+
+            let request = got.await.unwrap().expect("nothing was posted");
+            assert!(request.starts_with("POST /a-topic "), "{request}");
+            assert!(request.contains("Content-Type: application/json"), "{request}");
+            assert!(!request.contains("Title: hatch"), "{request}");
+            let body = request.split("\r\n\r\n").nth(1).expect("a body");
+            let body: serde_json::Value = serde_json::from_str(body).expect("JSON");
+            assert_eq!(body["title"], "hatch");
+            let message = body["message"].as_str().expect("a message");
+            assert!(message.ends_with("is waiting for you: 1 second left to decide."), "{message}");
         }
 
         #[tokio::test]

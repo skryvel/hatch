@@ -173,6 +173,10 @@ pub struct Config {
     /// `user`, for one. Empty posts the message as the whole body, which is
     /// what ntfy reads. See [`crate::notify::body`].
     pub notify_form: BTreeMap<String, String>,
+    /// Post a JSON object of `title`, `message` and any `notify_form` fields
+    /// instead, with `Content-Type: application/json`: what a Pushover
+    /// webhook reads. See [`crate::notify::Shape`].
+    pub notify_json: bool,
     /// Which tools an agent is offered: `both` or `batch`. See [`Tools`].
     pub tools: Tools,
     /// Which palette the approval window draws in: `dark` or `light`.
@@ -347,6 +351,7 @@ impl Default for Config {
             sound: default_sound(),
             notify_url: String::new(),
             notify_form: BTreeMap::new(),
+            notify_json: false,
             tools: Tools::default(),
             font_size: DEFAULT_FONT_SIZE,
             theme: Theme::default(),
