@@ -1246,6 +1246,9 @@ pub fn run(scenario: Scenario, shot: Option<PathBuf>, theme: Option<Theme>) -> a
         "hatch — preview",
         font_size,
         theme,
+        // Not the remembered height: a screenshot is the same size whoever
+        // takes it.
+        crate::prompt_ui::WINDOW_SIZE[1],
         Box::new(move |_cc| {
             let (to_window, inbox) = std::sync::mpsc::channel();
             let (nobody, _swallowed) = Nobody::new();

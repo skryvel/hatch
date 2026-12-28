@@ -137,6 +137,7 @@
 //! is not worth a window.
 
 pub mod guard;
+pub mod height;
 pub mod panes;
 pub mod reviewing;
 pub mod sound;
@@ -198,7 +199,10 @@ pub(crate) fn numbered_title(number: u64) -> String {
 /// enough of them that ordinary source lines sent the whole diff to the
 /// unified fallback. Height is unchanged -- the panes scroll, and a taller
 /// window would only take more of the screen for the same reading.
-const WINDOW_SIZE: [f32; 2] = [1280.0, 700.0];
+///
+/// The height is where a window opens until the reader resizes one: after
+/// that it opens as tall as they left it. See [`height`].
+pub(crate) const WINDOW_SIZE: [f32; 2] = [1280.0, 700.0];
 
 /// How often the window redraws when nothing arrives.
 ///
@@ -1571,6 +1575,10 @@ pub(crate) type Build = Box<dyn FnOnce(&eframe::CreationContext<'_>) -> Box<dyn 
 /// changing a pixel of what it is a preview *of*. Everything a reader sees
 /// inside the frame comes from the same code either way.
 ///
+/// `height` is how tall it opens. A request's window opens at the height the
+/// reader last left one at; a preview opens at [`WINDOW_SIZE`]'s, so that a
+/// screenshot is the same size whoever takes it.
+///
 /// # Errors
 ///
 /// The window could not be opened at all. What happens *in* it is the
@@ -1579,13 +1587,14 @@ pub(crate) fn open_window(
     title: &str,
     font_size: f32,
     theme: theme::Theme,
+    height: f32,
     build: Build,
 ) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
             .with_title(title)
-            .with_inner_size(WINDOW_SIZE)
+            .with_inner_size([WINDOW_SIZE[0], height])
             // A no-op on Wayland, where only the compositor may raise a
             // window, and correct everywhere else. The Wayland answer is a
             // compositor rule matching the app id above.
@@ -1659,12 +1668,17 @@ pub fn run_prompt() -> anyhow::Result<()> {
     // `crate::prefs`. A window that would not open over a preference it could
     // not read would be a denial of a request nobody was ever shown.
     let prefs = PrefsFile::from_env();
+    // Before the window exists, because it is opened at this height and not
+    // moved to it: a window that opened short and then grew would jump under
+    // the reader's eyes.
+    let opening = height::opening(prefs.read().height, WINDOW_SIZE[1]);
 
     let app_fatal = Arc::clone(&fatal);
     open_window(
         WINDOW_TITLE,
         font_size,
         theme,
+        opening,
         Box::new(move |cc| {
             // The reader is started here, not before, so it has a real
             // context to wake and so a window that never opens never reads a
@@ -1859,6 +1873,7 @@ pub(crate) struct PromptApp {
     /// Read only by the control that was asked for, which flashes the reason
     /// it is dead. See [`REFUSAL_NOTICE`].
     refused: Option<(guard::Toggle, Instant)>,
+    height: height::HeightWatch,
     fatal: Arc<OnceLock<String>>,
 }
 
@@ -1904,6 +1919,9 @@ impl PromptApp {
             copied: None,
             paging: None,
             refused: None,
+            // The height `run_prompt` opened the window at, worked out the
+            // same way, so the first frame has nothing to write.
+            height: height::HeightWatch::new(height::opening(remembered.height, WINDOW_SIZE[1])),
             fatal,
         }
     }
@@ -1912,6 +1930,26 @@ impl PromptApp {
     /// started before the window has anything to keep.
     fn kept(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.kept)
+    }
+
+    /// Look at how tall the window is, and write it down once it has held.
+    ///
+    /// Separate from [`eframe::App::logic`] so a test can hand it a frame.
+    /// The size comes from the frame's own rectangle and not from the
+    /// viewport's `inner_rect`, which Wayland leaves empty.
+    fn watch_height(&mut self, ctx: &egui::Context, now: Instant) {
+        // Outside the closure: egui's context must not be asked anything
+        // while it is lending out its input.
+        let zoom = ctx.zoom_factor();
+        let seen = ctx.input(|i| {
+            let viewport = i.viewport();
+            let unchosen = [viewport.maximized, viewport.fullscreen, viewport.minimized]
+                .contains(&Some(true));
+            height::seen(i.viewport_rect().height(), zoom, unchosen)
+        });
+        if let Some(height) = self.height.see(seen, now) {
+            self.prefs.update(|prefs| prefs.height = Some(height));
+        }
     }
 
     /// What this window currently is.
@@ -2254,7 +2292,12 @@ impl eframe::App for PromptApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.state.dismiss();
         }
+        self.watch_height(ctx, now);
         if self.state.take_close() {
+            // A height still settling is written now: there is no later.
+            if let Some(height) = self.height.flush() {
+                self.prefs.update(|prefs| prefs.height = Some(height));
+            }
             if let Some(why) = self.state.broken() {
                 let _ = self.fatal.set(why.to_string());
             }
@@ -2272,6 +2315,7 @@ impl eframe::App for PromptApp {
             Some(CLOCK_TICK),
             self.refused.map(|(_, at)| REFUSAL_NOTICE.saturating_sub(at.elapsed())),
             self.guard.opens_in(now),
+            self.height.due_in(now),
         ]
         .into_iter()
         .flatten()
@@ -6023,6 +6067,79 @@ mod tests {
         assert!(drawn.contains("a line it printed"), "unwrapped output went missing: {drawn}");
     }
 
+    // ---- the height a window opens at ---------------------------------------
+
+    /// One frame of `raw`, in which the window looks at its height.
+    fn a_frame_sized(app: &mut PromptApp, ctx: &egui::Context, raw: egui::RawInput, at: Instant) {
+        let mut out = ctx.run_ui(raw, |ui| app.watch_height(ui.ctx(), at));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_window_left_taller_is_the_height_the_next_one_opens_at() {
+        let (_root, paths) = a_prefs_file();
+        let (mut app, _sink) = an_awaiting_window_remembering(PrefsFile::at(&paths));
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        let taller = egui::vec2(WINDOW_SIZE[0], 900.0);
+
+        a_frame_sized(&mut app, &ctx, raw_sized(Vec::new(), opening_size()), start);
+        a_frame_sized(&mut app, &ctx, raw_sized(Vec::new(), taller), start);
+        assert_eq!(PrefsFile::at(&paths).read().height, None, "written before it settled");
+        let settled = start + height::SETTLE;
+        a_frame_sized(&mut app, &ctx, raw_sized(Vec::new(), taller), settled);
+        assert_eq!(PrefsFile::at(&paths).read().height, Some(900));
+
+        let opening = height::opening(PrefsFile::at(&paths).read().height, WINDOW_SIZE[1]);
+        assert_eq!(opening, 900.0, "the next window would open at {opening}");
+        let (mut next, _sink) = an_awaiting_window_remembering(PrefsFile::at(&paths));
+        a_frame_sized(&mut next, &ctx, raw_sized(Vec::new(), taller), start);
+        assert_eq!(next.height.due_in(start), None, "the height it opened at is news to it");
+    }
+
+    #[test]
+    fn a_height_is_counted_in_pixels_whatever_the_zoom() {
+        let (_root, paths) = a_prefs_file();
+        let (mut app, _sink) = an_awaiting_window_remembering(PrefsFile::at(&paths));
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(1.25);
+        let start = Instant::now();
+        // 720 points at 1.25 is 900 pixels, which is what the window opens in.
+        let size = egui::vec2(1024.0, 720.0);
+        // The zoom is egui's from the frame after it is set.
+        ctx.run_ui(raw_sized(Vec::new(), size), |_| {}).textures_delta.clear();
+        assert_eq!(ctx.zoom_factor(), 1.25);
+        a_frame_sized(&mut app, &ctx, raw_sized(Vec::new(), size), start);
+        a_frame_sized(&mut app, &ctx, raw_sized(Vec::new(), size), start + height::SETTLE);
+        assert_eq!(PrefsFile::at(&paths).read().height, Some(900));
+    }
+
+    #[test]
+    fn a_maximized_window_and_a_preview_write_no_height() {
+        let (_root, paths) = a_prefs_file();
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        let screen = egui::vec2(2560.0, 1400.0);
+        let maximized = || {
+            let mut raw = raw_sized(Vec::new(), screen);
+            let info = egui::ViewportInfo { maximized: Some(true), ..Default::default() };
+            raw.viewports.insert(egui::ViewportId::ROOT, info);
+            raw
+        };
+        let (mut app, _sink) = an_awaiting_window_remembering(PrefsFile::at(&paths));
+        for at in [start, start + height::SETTLE * 2] {
+            a_frame_sized(&mut app, &ctx, maximized(), at);
+        }
+        assert_eq!(PrefsFile::at(&paths).read().height, None, "the screen's height was kept");
+
+        let (mut preview, _sink) =
+            an_awaiting_window_remembering(PrefsFile::at(&paths).read_only());
+        for at in [start, start + height::SETTLE * 2] {
+            a_frame_sized(&mut preview, &ctx, raw_sized(Vec::new(), screen), at);
+        }
+        assert_eq!(PrefsFile::at(&paths).read().height, None, "a preview wrote a height");
+    }
+
     #[test]
     fn a_lingering_window_shows_the_output_the_outcome_and_how_long_it_is_staying() {
         let mut app = a_finished_window_showing("echo marker", "a line it printed\n");
@@ -8350,6 +8467,7 @@ mod tests {
             review: false,
             sound: false,
             wrap: true,
+            height: None,
         });
         let (mut app, _sink) = an_awaiting_window_remembering(PrefsFile::at(&paths));
         assert!(!app.closes_on_decide(), "it would have closed over the output it was asked for");
@@ -8603,6 +8721,7 @@ mod tests {
                 review: false,
                 sound: false,
                 wrap: true,
+                height: None,
             },
             "this window trampled what the one beside it saved"
         );
@@ -8678,6 +8797,7 @@ mod tests {
             review: false,
             sound: false,
             wrap: true,
+            height: None,
         };
         PrefsFile::at(&paths).write(&stored);
         let (mut app, sink) = a_write_window_remembering(PrefsFile::at(&paths));
@@ -9227,6 +9347,7 @@ mod tests {
             review: false,
             sound: false,
             wrap: true,
+            height: None,
         };
         PrefsFile::at(&paths).write(&stored);
         let (app, _sink) = a_window_whose_review_box_was_clicked(PrefsFile::at(&paths));
@@ -9683,6 +9804,7 @@ mod tests {
             review: true,
             sound: false,
             wrap: true,
+            height: None,
         };
         PrefsFile::at(&paths).write(&stored);
         let (mut app, sink) = a_reviewing_window();

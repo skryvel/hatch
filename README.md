@@ -1465,7 +1465,8 @@ request is drawn in whatever that is.
 
 `$XDG_STATE_HOME/hatch/prefs.toml`, by default
 `~/.local/state/hatch/prefs.toml`. One file, one job: the choices the window
-writes down because you ticked them in it. Seven keys —
+writes down because you ticked them in it, or, for one, because you resized
+it. Seven boxes —
 
 | Key | What ticking it remembers |
 |---|---|
@@ -1479,9 +1480,18 @@ writes down because you ticked them in it. Seven keys —
 
 — and there is nothing to hand-edit: ticking the box in the window is how each
 one is set, and Alt+C, Alt+S, Alt+R and Alt+W are how four of them are set
-without the mouse. Every default but `wrap` is off, and `wrap` is on because
-output wrapped before there was a box for it, so a first run and a file hatch
-cannot read are the same window.
+without the mouse.
+
+An eighth key, `height`, is not a box. Resize a window and, once the new
+height has held for half a second, it is written down; the next window opens
+that tall, between 480 and 4320 pixels. Only the height is kept: the width is
+what the side-by-side diff is measured against. A maximized or fullscreen
+window writes nothing, and `hatch preview` always opens at the default 700, so
+a screenshot is the same size whoever takes it.
+
+Every box but `wrap` starts off, and `wrap` is on because output wrapped
+before there was a box for it, so a first run and a file hatch cannot read are
+the same window.
 
 Most of them change what you see or hear. `review` changes what the agent is
 sent, and only ever in the direction of less: every run waits for you, and a

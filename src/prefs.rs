@@ -220,6 +220,16 @@ pub struct Prefs {
     /// when nothing has been written, which is how output was drawn before
     /// there was a box: a file from before it reads back as it looked.
     pub wrap: bool,
+    /// How tall the next window opens, in logical pixels: the height the
+    /// reader last left a window at.
+    ///
+    /// Not a box. Written by resizing a window, once the new height has held
+    /// for a moment, and read when the next one opens, held to a range a
+    /// window can use. See `crate::prompt_ui::height`. `None` is the default
+    /// height, which is what a file from before this key reads as. Only the
+    /// height: the width is what the side-by-side diff is measured against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 impl Default for Prefs {
@@ -232,6 +242,7 @@ impl Default for Prefs {
             terminal: false,
             sound: false,
             wrap: true,
+            height: None,
         }
     }
 }
@@ -534,6 +545,7 @@ mod tests {
                 review: false,
                 sound: false,
                 wrap: true,
+                height: None,
             }
         );
 
@@ -547,6 +559,7 @@ mod tests {
             // The one box that starts ticked, so it is written unticked here:
             // written ticked it would read back the same from no file at all.
             wrap: false,
+            height: Some(900),
         };
         file.write(&every);
         assert_eq!(
@@ -571,6 +584,7 @@ mod tests {
             review: true,
             sound: false,
             wrap: true,
+            height: None,
         });
 
         // A second window that opened before any of that and knows nothing
@@ -587,6 +601,7 @@ mod tests {
                 review: true,
                 sound: false,
                 wrap: true,
+                height: None,
             },
             "a window writing one box trampled the others"
         );
@@ -610,6 +625,7 @@ mod tests {
                 review: false,
                 sound: false,
                 wrap: true,
+                height: None,
             }
         );
     }
