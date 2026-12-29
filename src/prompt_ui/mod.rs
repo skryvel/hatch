@@ -2558,9 +2558,11 @@ impl PromptApp {
                 // output in front of them and a decision to make about it,
                 // which is the whole case for a key that moves it.
                 Action::Scroll(page) => self.page_output(page),
-                // The one box this screen draws. The others' chords mean
+                // The two boxes this screen draws. The others' chords mean
                 // nothing here, as there is no box for them to flip.
-                Action::Toggle(guard::Toggle::Review) => self.flip(guard::Toggle::Review),
+                Action::Toggle(toggle @ (guard::Toggle::Review | guard::Toggle::Wrap)) => {
+                    self.flip(toggle)
+                }
                 Action::Toggle(_)
                 | Action::Keep
                 | Action::Copy
@@ -2685,8 +2687,10 @@ impl PromptApp {
         // to, and a chord that changed a preference nobody could see change
         // would be the invisible write this whole design is against. The
         // review box is the exception because it is drawn again on the review
-        // screen, where it sets what the next window does.
-        let reviewing = self.state.phase() == Phase::Reviewing && toggle == guard::Toggle::Review;
+        // screen, where it sets what the next window does, and so is the wrap
+        // box, which that screen draws over the output.
+        let reviewing = self.state.phase() == Phase::Reviewing
+            && matches!(toggle, guard::Toggle::Review | guard::Toggle::Wrap);
         if self.state.phase() != Phase::AwaitingVerdict && !reviewing {
             return;
         }
@@ -2707,10 +2711,14 @@ impl PromptApp {
             // Through the same setter the click goes through, so the
             // keyboard and the mouse cannot end up remembering different
             // things -- which is this method's whole claim.
-            // Never produced while there is a question: its box is over the
-            // output, and a window that is asking has none. See
-            // `guard::watching`.
-            guard::Toggle::Wrap => {}
+            // Only the review screen has output under a question. The
+            // approval screen has none and no box for it, so the chord is
+            // nothing there, and silently: there is no box to flash.
+            guard::Toggle::Wrap => {
+                if self.state.phase() == Phase::Reviewing {
+                    self.set_wrap(!self.wrap);
+                }
+            }
             guard::Toggle::Review => match self.runs() {
                 true => self.set_review(!self.review),
                 // A write prints nothing, so there is no output to hold back
@@ -9836,6 +9844,67 @@ mod tests {
             stderr: crate::review::Captured { text: String::new(), truncated: false },
         };
         review
+    }
+
+    #[test]
+    fn a_long_line_under_review_wraps_inside_the_window_until_alt_w_says_not_to() {
+        // The report: the review screen was the one place output could not be
+        // wrapped, so a long line was read by scrolling sideways.
+        let long = format!("{} end-of-it", "a-long-word ".repeat(60));
+        let mut review = a_review();
+        review.output = crate::review::Sections::Streams {
+            stdout: crate::review::Captured { text: format!("{long}\nshort\n"), truncated: false },
+            stderr: crate::review::Captured { text: String::new(), truncated: false },
+        };
+        let (mut app, sink) = a_reviewing_window_of(review);
+        let (_root, paths) = a_prefs_file();
+        app.prefs = PrefsFile::at(&paths);
+        assert!(app.wrap, "output wraps until somebody says otherwise");
+        let ctx = egui::Context::default();
+        apply_faces(&ctx);
+        apply_font_size(&ctx, 16.0);
+        let now = past_the_guard();
+        let width = opening_size().x;
+        let line = |shapes: &[egui::epaint::ClippedShape]| {
+            text_rects(shapes)
+                .into_iter()
+                .find(|(text, _)| text.contains("a-long-word a-long-word"))
+                .map(|(_, rect)| rect)
+                .expect("the long line is not on screen")
+        };
+
+        let shapes = a_settled_frame(&mut app, &ctx, now);
+        let drawn: String = text_rects(&shapes).into_iter().map(|(text, _)| text + "\n").collect();
+        assert!(drawn.contains(WRAP_LABEL), "{drawn}");
+        assert!(drawn.contains(guard::WRAP_CHORD), "the chord is not on the screen: {drawn}");
+        let wrapped = line(&shapes);
+        assert!(wrapped.right() <= width, "a wrapped line ran past the window: {wrapped:?}");
+        let mono = egui::TextStyle::Monospace.resolve(&ctx.global_style());
+        let row = ctx.fonts_mut(|fonts| fonts.row_height(&mono));
+        assert!(wrapped.height() > 2.0 * row, "the line did not wrap: {wrapped:?}");
+
+        // The editor wraps too. It always has, box or no box; this says it
+        // still does with the panes wrapped around it.
+        let edit = drawn_at(&mut app, &ctx, reviewing::EDIT_LABEL, now).expect("no edit button");
+        click_at(&mut app, &ctx, edit.center(), now);
+        let editing = line(&a_settled_frame(&mut app, &ctx, now));
+        assert!(app.draft.editing(), "the editor did not open");
+        assert!(editing.right() <= width, "the editor ran the line past the window: {editing:?}");
+        assert!(editing.height() > 2.0 * row, "the editor did not wrap: {editing:?}");
+        let undo = drawn_at(&mut app, &ctx, reviewing::UNEDIT_LABEL, now).expect("no undo button");
+        click_at(&mut app, &ctx, undo.center(), now);
+        a_settled_frame(&mut app, &ctx, now);
+        assert!(!app.draft.editing(), "the editor did not close");
+
+        a_live_frame(&mut app, &ctx, vec![chord(egui::Key::W, egui::Modifiers::ALT)], now);
+        assert!(!app.wrap, "Alt+W did not reach the box on the review screen");
+        assert!(!PrefsFile::at(&paths).read().wrap, "and the next window would wrap again");
+        let unwrapped = line(&a_settled_frame(&mut app, &ctx, now));
+        assert!(unwrapped.width() > width, "unwrapped, the line still fits: {unwrapped:?}");
+        assert!(unwrapped.height() < 1.5 * row, "unwrapped, it is still wrapped: {unwrapped:?}");
+
+        assert_eq!(app.state.phase(), Phase::Reviewing, "the box ended the review");
+        assert!(sink.lock().unwrap().is_empty(), "the box answered the review");
     }
 
     /// Which output lines are on screen in this frame.

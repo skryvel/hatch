@@ -596,11 +596,29 @@ impl PromptApp {
         let captured: Vec<(Section, Captured)> =
             review.output.iter().map(|(section, captured)| (section, captured.clone())).collect();
 
-        // Said where the output is, because paging is the one thing on this
-        // window with no control to print its key on. See `guard::PAGE_KEYS`.
-        ui.label(
-            egui::RichText::new(guard::PAGE_KEYS).small().color(ui.visuals().weak_text_color()),
-        );
+        // The wrap box is the viewer's, with the viewer's chord and the same
+        // remembered answer: one choice about how output is drawn, wherever
+        // it is. The page keys are said beside it, because paging is the one
+        // thing on this window with no control to print its key on. See
+        // `guard::PAGE_KEYS`.
+        let mut wrap = self.wrap;
+        let wrapped = ui
+            .horizontal(|ui| {
+                let wrapped = ui.add(egui::Checkbox::new(
+                    &mut wrap,
+                    with_chord(egui::RichText::new(super::WRAP_LABEL).small(), guard::WRAP_CHORD),
+                ));
+                ui.label(
+                    egui::RichText::new(guard::PAGE_KEYS)
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                );
+                wrapped.changed()
+            })
+            .inner;
+        if wrapped {
+            self.set_wrap(wrap);
+        }
 
         // A pane over nothing is a column of empty screen where the output
         // the reader is actually deciding about could have been. The index
@@ -739,7 +757,16 @@ impl PromptApp {
             let place = egui::Id::new(("hatch-review-place", name));
             let editing = self.draft.editing();
             let was = ui.data(|data| data.get_temp::<(bool, f32)>(place));
-            let mut scroll = egui::ScrollArea::both()
+            // Wrapped, the pane scrolls down only and both views break a long
+            // line at its edge. A place is then a height rather than a line,
+            // and the two views wrap at the same width, so it is near enough
+            // the same text.
+            let wrap = self.wrap;
+            let scroll = match wrap {
+                true => egui::ScrollArea::vertical(),
+                false => egui::ScrollArea::both(),
+            };
+            let mut scroll = scroll
                 .id_salt(("hatch-review", name))
                 .auto_shrink([false, false])
                 // A bar across an output that fits is a control for nothing,
@@ -854,6 +881,22 @@ impl PromptApp {
             // who started editing landed further down the further down they
             // had read.
             ui.spacing_mut().item_spacing.y = 0.0;
+            if wrap {
+                // Every line, not only the rows in view: a wrapped line is as
+                // tall as it wraps to, so which lines are in view cannot be
+                // counted off a height. egui keeps each laid-out line between
+                // frames and paints only those in view.
+                let shown = scroll.show(ui, |ui| {
+                    panes::page_by(ui, paging, row);
+                    for line in &lines {
+                        let bare = line.strip_suffix('\n').unwrap_or(line);
+                        let text = egui::RichText::new(reveal(bare)).monospace();
+                        ui.add(egui::Label::new(text).wrap());
+                    }
+                });
+                ui.data_mut(|data| data.insert_temp(place, (false, shown.state.offset.y / row)));
+                return;
+            }
             let shown = scroll.show_rows(ui, row, lines.len(), |ui, range| {
                 panes::page_by(ui, paging, row);
                 for line in &lines[range] {

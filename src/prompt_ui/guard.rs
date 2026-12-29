@@ -391,7 +391,8 @@ pub enum Toggle {
     Close,
     /// "Show me the output before it is sent".
     Review,
-    /// "Wrap long lines", over the output of a watched run.
+    /// "Wrap long lines", over the output of a watched run and over the
+    /// output on the review screen.
     Wrap,
 }
 
@@ -802,6 +803,9 @@ fn toggle_chord(key: Key, m: Modifiers) -> Option<Toggle> {
         Key::S => Some(Toggle::Stream),
         Key::C => Some(Toggle::Close),
         Key::R => Some(Toggle::Review),
+        // The review screen's box over the output. The approval screen has
+        // no output and draws no box for it, and takes the chord as nothing.
+        Key::W => Some(Toggle::Wrap),
         _ => None,
     }
 }
@@ -898,11 +902,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn alt_w_wraps_on_a_watched_window_and_nowhere_else() {
+    fn alt_w_wraps_where_there_is_output_to_wrap() {
         assert_eq!(watching(Key::W, Modifiers::ALT), Some(Action::Toggle(Toggle::Wrap)));
         assert_eq!(watching(Key::W, Modifiers::NONE), None, "a bare W is not ours");
-        // A window that is asking has no output to wrap, and no box for it.
-        assert_eq!(toggle_chord(Key::W, Modifiers::ALT), None);
+        // A window that is asking about output has a box for it; one asking
+        // about a command takes the chord and does nothing with it.
+        assert_eq!(toggle_chord(Key::W, Modifiers::ALT), Some(Toggle::Wrap));
+        assert_eq!(toggle_chord(Key::W, Modifiers::NONE), None, "a bare W is a letter");
     }
 
     /// A clock the test drives by hand, so nothing here sleeps.

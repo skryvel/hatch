@@ -934,7 +934,9 @@ lines stay.
 
 `Space` pages the output down and `Shift+Space` pages it back up, whenever no
 field on the screen has the keyboard — so the space bar is still a space while
-you are typing a filter. **Send this** (`Ctrl+Enter`, `Shift+Enter`, or
+you are typing a filter. **Wrap long lines** (Alt+W) is over the output here
+too, the same box as on the running window, and it remembers the same answer.
+It changes the read-only panes; the editor always wraps. **Send this** (`Ctrl+Enter`, `Shift+Enter`, or
 `Alt+A` pressed twice) sends what is on the screen; in the editor Shift+Enter
 is a line break instead.
 **Send nothing** (`Esc`) sends none of it. Both wait out the typing guard,
@@ -1496,7 +1498,7 @@ it. Seven boxes —
 | `terminal` | The command gets a terminal of its own |
 | `show_original` | The window opens on the original text instead of the annotated one |
 | `sound` | A window opening plays a sound |
-| `wrap` | A watched run's output wraps at the window's edge instead of scrolling sideways |
+| `wrap` | Output wraps at the window's edge instead of scrolling sideways, on a watched run and on the review screen |
 
 — and there is nothing to hand-edit: ticking the box in the window is how each
 one is set, and Alt+C, Alt+S, Alt+R and Alt+W are how four of them are set
