@@ -237,22 +237,42 @@ pub fn unavailable(terminal: &[String], env: &Env) -> Option<NoTerminal> {
 /// script however the terminal was started — an environment can be replaced by
 /// a terminal that hands the work to another process, and an argument cannot.
 ///
-/// `SHELL` is forced for the one line that needs it: `script` runs its
-/// `--command` through `$SHELL`, and `$SHELL` on this machine is whatever the
-/// person's login shell is. The constant below is bash, so bash is what reads
-/// it.
+/// There are two `script`s and they share no long option. util-linux's is
+/// the one on Linux and the only one that answers `--version` with its name.
+/// The BSD one, which macOS ships, refuses every long option and takes the
+/// file and the command as plain arguments. The runner asks which it has,
+/// rather than which platform it is on, because the `script` first on the
+/// terminal's `PATH` is the one that runs whatever the platform.
 ///
-/// The status is written after `script` returns and `script` is asked for
-/// `--return`, so the number in the file is the command's own. It is a number
-/// as a shell reports one: a command killed by signal 9 is `137`, not a signal
-/// hatch could name, because the shell is all there is between here and it.
+/// * **util-linux.** `SHELL` is forced for the one line that needs it:
+///   `script` runs its `--command` through `$SHELL`, and `$SHELL` on this
+///   machine is whatever the person's login shell is. The constant is bash,
+///   so bash is what reads it. `--return` makes `script` exit with the
+///   command's status.
+/// * **BSD.** The command is an argv, executed as one, so no shell reads
+///   anything here. It exits with the command's status without being asked.
+///   `-t 0` writes each read through to the file at once: by default the file
+///   is flushed every thirty seconds, and a transcript that is not growing
+///   is one of the signs [`run`] reads as a run that has stopped.
+///
+/// The status is written after `script` returns, so the number in the file is
+/// the command's own. It is a number as `script` reports one, and the two do
+/// not agree about a command killed by a signal: util-linux's says `137` for
+/// signal 9, as a shell would, and BSD's says `9`.
 const RUNNER_SCRIPT: &str = r#"#!/bin/bash
 # Written by hatch for one approved command; removed when that command ends.
 # Nothing in this file came from the request -- see src/exec/interactive.rs.
 export HATCH_RUN_DIR=${0%/*}
 : > "$HATCH_RUN_DIR/started"
-SHELL=/bin/bash script --quiet --return --log-out "$HATCH_RUN_DIR/transcript" \
-	--command 'exec bash "$HATCH_RUN_DIR/inner"'
+case "$(script --version 2>&1)" in
+*util-linux*)
+	SHELL=/bin/bash script --quiet --return --log-out "$HATCH_RUN_DIR/transcript" \
+		--command 'exec bash "$HATCH_RUN_DIR/inner"'
+	;;
+*)
+	script -q -t 0 "$HATCH_RUN_DIR/transcript" bash "$HATCH_RUN_DIR/inner"
+	;;
+esac
 printf '%s\n' "$?" > "$HATCH_RUN_DIR/status"
 "#;
 
@@ -268,6 +288,11 @@ printf '%s\n' "$?" > "$HATCH_RUN_DIR/status"
 ///
 /// Then the working directory the window stated, then `exec`. `exec` matters:
 /// the pid that was recorded has to become the command, not the parent of it.
+///
+/// The argv is read one NUL-ended field at a time with `read -d ''`, not with
+/// `mapfile -d ''`, which needs bash 4.4. macOS ships bash 3.2 as `/bin/bash`,
+/// and there `mapfile` does not exist at all. `IFS=` and `-r` keep each field
+/// byte for byte: no blanks trimmed, no backslash read as an escape.
 const INNER_SCRIPT: &str = r#"#!/bin/bash
 # Written by hatch for one approved command -- see src/exec/interactive.rs.
 printf '%s\n' "$$" > "$HATCH_RUN_DIR/pid"
@@ -275,7 +300,10 @@ cd -- "$(< "$HATCH_RUN_DIR/cwd")" || {
 	printf 'hatch: the working directory this was approved for cannot be entered\n' >&2
 	exit 125
 }
-mapfile -d '' -t argv < "$HATCH_RUN_DIR/argv"
+argv=()
+while IFS= read -r -d '' arg; do
+	argv+=("$arg")
+done < "$HATCH_RUN_DIR/argv"
 exec "${argv[@]}"
 "#;
 
@@ -431,12 +459,16 @@ pub async fn run(
         // whatever the terminal process did. This is what stops a terminal
         // that handed the work to another process and returned from being read
         // as a command that finished.
+        //
+        // So is a command that is still there. A launcher that returns at once
+        // -- `osascript` asking iTerm2 for a window, `open -a` -- leaves
+        // nothing behind for hatch to wait on, and a command waiting at a
+        // prompt prints nothing for as long as the person takes to answer it.
         let seen = session.transcript_len();
-        if seen > transcript_len {
-            transcript_len = seen;
-            if terminal_output.is_some() {
-                quiet_since = Some(Instant::now());
-            }
+        let growing = seen > transcript_len;
+        transcript_len = transcript_len.max(seen);
+        if terminal_output.is_some() && (growing || session.command_running()) {
+            quiet_since = Some(Instant::now());
         }
         if quiet_since.is_some_and(|at| at.elapsed() >= AFTER_TERMINAL) {
             break None;
@@ -640,6 +672,17 @@ impl Session {
         let text = std::fs::read_to_string(self.path(PID)).ok()?;
         let pid: i32 = text.trim().parse().ok()?;
         (pid > 0).then(|| Pid::from_raw(pid))
+    }
+
+    /// Whether anything in the command's process group is still alive.
+    ///
+    /// Asked with signal 0, which delivers nothing, and only a group this
+    /// user may signal counts. One that is somebody else's is not the one
+    /// this run made: it is the number reused after the command died, and
+    /// counting it would keep hatch waiting on a group Kill cannot reach.
+    fn command_running(&self) -> bool {
+        let Some(pgid) = self.command_group() else { return false };
+        nix::sys::signal::killpg(pgid, None).is_ok()
     }
 
     /// End the command and everything it started. Returns whether there was a
@@ -1120,6 +1163,99 @@ mod tests {
         );
         assert_eq!(out.exit_code, Some(0));
         assert!(out.transcript.unwrap().contains("the end"));
+    }
+
+    #[tokio::test]
+    async fn a_launcher_that_lets_go_still_waits_for_a_command_that_says_nothing() {
+        // The test above passes only because `setsid --fork` hands its pipes
+        // down, so hatch is still holding something of the terminal's. A
+        // launcher like `osascript` asking iTerm2 for a window, or `open -a`,
+        // keeps none: it exits, its pipes close, and the command runs where
+        // hatch cannot see it. A command waiting at a prompt prints nothing,
+        // so a transcript that has stopped growing says nothing about it. Its
+        // process group being alive does. Longer than `AFTER_TERMINAL`, which
+        // is when hatch used to give up and report no status at all.
+        let (dir, env) = fixture();
+        let detached = r#"setsid --fork bash "$0" </dev/null >/dev/null 2>&1"#;
+        let term = vec!["bash".to_string(), "-c".to_string(), detached.to_string()];
+        let quiet_for = AFTER_TERMINAL + Duration::from_secs(2);
+        let command = format!("sleep {}; echo the end", quiet_for.as_secs());
+        let started = std::time::Instant::now();
+        let out = within(run(&shell_argv(&command), &env, dir.path(), opts(&term, dir.path())))
+            .await
+            .expect("the terminal started");
+
+        assert!(started.elapsed() >= quiet_for, "answered after {:?}", started.elapsed());
+        assert_eq!(out.exit_code, Some(0), "{:?}", out.transcript);
+        assert!(out.transcript.unwrap().contains("the end"));
+    }
+
+    #[test]
+    fn the_inner_runner_needs_no_builtin_the_bash_on_a_mac_lacks() {
+        // `/bin/bash` on macOS is 3.2, which has no `mapfile` and no
+        // `readarray`. Switched off here, the inner runner still has to read
+        // the argv back byte for byte.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let argv = ["printf", "<%s>", "a b", "  lead", "back\\slash", "new\nline", ""];
+        let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+        let session = Session::create(dir.path(), &argv, dir.path()).unwrap();
+        let ran = std::process::Command::new("bash")
+            .args(["-c", r#"enable -n mapfile readarray; . "$1""#, "-"])
+            .arg(session.path(INNER))
+            .env("HATCH_RUN_DIR", session.dir.path())
+            .output()
+            .unwrap();
+
+        let said = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{said}");
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout),
+            "<a b><  lead><back\\slash><new\nline><>",
+            "{said}"
+        );
+        assert!(session.command_group().is_some(), "the pid was not recorded");
+    }
+
+    #[tokio::test]
+    async fn a_bsd_script_is_given_the_file_and_the_command_as_arguments() {
+        // macOS ships BSD `script`, which refuses every long option the
+        // util-linux one is given: `script --quiet` is a usage message and
+        // an exit status of 1, and nothing runs. This stands in for it --
+        // no long options, `-q -t 0 FILE COMMAND...` -- so the branch the
+        // runner takes on a Mac runs here, with the real runners around it.
+        let (dir, env) = fixture();
+        let bin = tempfile::tempdir().unwrap();
+        let fake = bin.path().join("script");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/bash
+case "$1" in --*) printf 'script: illegal option -- -\n' >&2; exit 1 ;; esac
+[ "$1 $2 $3" = "-q -t 0" ] || { printf 'script: unexpected %s\n' "$*" >&2; exit 64; }
+file=$4
+shift 4
+printf 'the bsd script ran\n' > "$file"
+"$@" >> "$file" 2>&1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = env;
+        let path = env.get("PATH").cloned().unwrap_or_default();
+        env.insert("PATH".to_string(), format!("{}:{path}", bin.path().display()));
+
+        let command = r#"printf '%s\n' 'a; b' "it's"; exit 3"#;
+        let term = terminal();
+        let out = within(run(&shell_argv(command), &env, dir.path(), opts(&term, dir.path())))
+            .await
+            .expect("the terminal must start");
+
+        let seen = out.transcript.expect("an interactive run always has one");
+        assert!(seen.contains("the bsd script ran"), "the util-linux branch ran: {seen:?}");
+        for literal in ["a; b", "it's"] {
+            assert!(seen.contains(literal), "{literal:?} did not survive: {seen:?}");
+        }
+        assert_eq!(out.exit_code, Some(3), "the command's status, as BSD script returns it");
     }
 
     #[tokio::test]

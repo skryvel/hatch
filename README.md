@@ -1077,6 +1077,26 @@ wrote `konsole` into a fresh config on macOS would be telling its owner to go
 and start a KDE program. Name a terminal in the file and it is used on any
 platform.
 
+**On macOS**, iTerm2 takes no program to run as an argument, so `terminal`
+asks it for a window through AppleScript instead. The runner's path arrives as
+the script's one argument:
+
+```toml
+terminal = ["osascript", "-e", "on run argv", "-e", "tell application \"iTerm\" to create window with default profile command (quoted form of item 1 of argv)", "-e", "end run"]
+```
+
+This line comes from iTerm2's scripting documentation. Unlike the two above,
+it has not yet been run against a real iTerm2. macOS asks once for permission
+to let it control iTerm. The runner works with either `script`: util-linux's
+on Linux, and the BSD one macOS ships, which takes none of util-linux's long
+options. It also needs nothing newer than the bash 3.2 that is `/bin/bash`
+there.
+
+`osascript` returns as soon as the window exists, and so does `open -a`. A
+launcher like that leaves hatch nothing of the terminal to wait on, so hatch
+waits on the command itself: the run is going for as long as the command's
+process group is alive, even while it prints nothing at a prompt.
+
 Where there is no terminal to be had — nothing configured, or the program
 named is not installed — hatch says so before anybody approves anything: the
 **Run it in a terminal** box is drawn dead with a sentence beside it naming
