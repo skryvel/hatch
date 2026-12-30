@@ -4436,16 +4436,19 @@ mod tests {
             let mut measured = Vec::new();
             let mut out = ctx.run_ui(raw_sized(Vec::new(), opening_size()), |ui| {
                 let least = primary_button(ui);
-                for (label, chord) in
-                    [("Approve", guard::APPROVE_CHORD), ("Deny", guard::DENY_CHORD)]
-                {
+                for (label, chord) in [
+                    ("Approve", guard::APPROVE_CHORD),
+                    // macOS's chord on the same button, measured here too.
+                    ("Approve", guard::LeftHand::CmdShiftA.approve_chord()),
+                    ("Deny", guard::DENY_CHORD),
+                ] {
                     let size = unfocusable(ui, primary(ui, label, chord)).rect.size();
                     measured.push((label, size, least));
                 }
             });
             out.textures_delta.clear();
 
-            assert_eq!(measured.len(), 2, "the buttons were not drawn");
+            assert_eq!(measured.len(), 3, "the buttons were not drawn");
             for (label, size, least) in &measured {
                 assert!(
                     size.x <= least.x,

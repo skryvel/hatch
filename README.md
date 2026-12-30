@@ -88,8 +88,8 @@ every control with a key prints that key on itself.*
   bare. The interval is deliberately not a config key.
 - **One keystroke, and the window gets out of the way.** `Ctrl+Enter`,
   `Shift+Enter` or `Alt+A` pressed twice approves — the last of those reachable
-  by the left hand alone, for when the right one is on the mouse — `Esc`
-  denies, and `Alt+S`, `Alt+C` and `Alt+R` work the three boxes.
+  by the left hand alone, for when the right one is on the mouse, and
+  `Cmd+Shift+A` once on macOS instead — `Esc` denies, and `Alt+S`, `Alt+C` and `Alt+R` work the three boxes.
   Tick *Close when I decide* once and it is remembered, along with whether you
   stream, whether you want a terminal and whether you read the output first. Once the command is running the note
   field is gone and bare letters are free, so `e`, `o` or Space keeps the
@@ -726,7 +726,10 @@ buffered and replayed. Enter is never a default-activate: approving takes a
 click, Ctrl+Enter, Shift+Enter or Alt+A pressed twice, and Esc is guarded on
 the same terms. One Alt+A does nothing, so a finger that slips off Alt+S onto
 it decides nothing; the second press has to come within a second, with no
-other key between. All of them are printed on the buttons, and printed exactly:
+other key between. On macOS the left-hand chord is Cmd+Shift+A, pressed
+once, because Option is how a Mac types letters: Option+A is `å`, and it
+went into the note field. Command types nothing, and Cmd+A stays the note
+field's select-all. All of them are printed on the buttons, and printed exactly:
 `Ctrl+Shift+Enter` is
 deliberately inert although each of its halves approves on its own, so a label
 loose enough for a reader to expect it to work would be the window promising
@@ -936,8 +939,9 @@ lines stay.
 field on the screen has the keyboard — so the space bar is still a space while
 you are typing a filter. **Wrap long lines** (Alt+W) is over the output here
 too, the same box as on the running window, and it remembers the same answer.
-It changes the read-only panes; the editor always wraps. **Send this** (`Ctrl+Enter`, `Shift+Enter`, or
-`Alt+A` pressed twice) sends what is on the screen; in the editor Shift+Enter
+It changes the read-only panes; the editor always wraps.
+**Send this** (`Ctrl+Enter`, `Shift+Enter`, or `Alt+A` pressed twice, which is
+`Cmd+Shift+A` once on macOS) sends what is on the screen; in the editor Shift+Enter
 is a line break instead.
 **Send nothing** (`Esc`) sends none of it. Both wait out the typing guard,
 which starts again when the review appears: it appears whenever the command

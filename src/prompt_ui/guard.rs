@@ -191,10 +191,23 @@ pub const TWICE_WITHIN: Duration = Duration::from_secs(1);
 /// stretch for a hand that already has the thumb on Alt. That chord does
 /// nothing now.
 ///
-/// The cost is macOS, where Option is how a layout types a second letter:
-/// `Option+A` is `å` on a US layout, so there this chord is a letter the note
-/// field would otherwise have had. The box chords already take `Option+S`,
-/// `Option+C` and `Option+R` the same way.
+/// # Why macOS has another
+///
+/// On macOS, Option is how a layout types a second letter: `Option+A` is
+/// `å` and `Option+Shift+A` is `Å`. The window takes the key press, but the
+/// letter comes as a separate event and reaches the note field, so each try
+/// at the chord typed `å` into the note. Command is the modifier that types
+/// nothing there: egui drops the text of any key pressed with it. So on
+/// macOS the third chord is `Cmd+Shift+A`, pressed once, and `Option+A` is
+/// a letter again. Not `Cmd+A`, which selects all the text in a field. The
+/// Shift is what stops a slip: a finger that slides off `Option+S` onto A
+/// is not holding Command and Shift. It is `Alt+Shift+A` from before this
+/// chord was pressed twice, with the modifier macOS keeps for commands. See
+/// [`LeftHand`].
+///
+/// The guard counts Command and Control as one modifier, so `Ctrl+Shift+A`
+/// also approves on macOS, as `Cmd+Enter` already did. The label names
+/// Command, because that is the key under a Mac user's thumb.
 ///
 /// One line was tried first and does not fit. The hint may not widen the
 /// button — the two buttons that decide are centred in a rect measured from
@@ -212,11 +225,46 @@ pub const TWICE_WITHIN: Duration = Duration::from_secs(1);
 /// `the_buttons_name_exactly_the_chords_the_guard_takes` reads it the way a
 /// user does — every line — and holds the rule to it, so the two cannot drift
 /// apart.
-pub const APPROVE_CHORD: &str = "Ctrl+Enter\nShift+Enter\nAlt+A twice";
+pub const APPROVE_CHORD: &str = LeftHand::HERE.approve_chord();
 
 /// What the send button says while a review editor holds the keyboard, where
 /// Shift+Enter is a line break. See [`Guard::classify`].
-pub const APPROVE_CHORD_COMPOSING: &str = "Ctrl+Enter\nAlt+A twice";
+pub const APPROVE_CHORD_COMPOSING: &str = LeftHand::HERE.approve_chord_composing();
+
+/// The approval chord for the left hand, which is the one chord that is not
+/// the same on every platform. See [`APPROVE_CHORD`] for why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftHand {
+    /// `Alt+A`, pressed twice. Everywhere but macOS.
+    AltATwice,
+    /// `Cmd+Shift+A`, pressed once. macOS, where Option types letters.
+    CmdShiftA,
+}
+
+impl LeftHand {
+    /// The one this build takes. A value rather than a `cfg` in the guard,
+    /// so the tests here hold the macOS rule to its label as well.
+    pub const HERE: LeftHand = match cfg!(target_os = "macos") {
+        true => LeftHand::CmdShiftA,
+        false => LeftHand::AltATwice,
+    };
+
+    /// What the Approve button says, with this chord on its last line.
+    pub const fn approve_chord(self) -> &'static str {
+        match self {
+            LeftHand::AltATwice => "Ctrl+Enter\nShift+Enter\nAlt+A twice",
+            LeftHand::CmdShiftA => "Ctrl+Enter\nShift+Enter\nCmd+Shift+A",
+        }
+    }
+
+    /// The same, while a review editor holds the keyboard.
+    pub const fn approve_chord_composing(self) -> &'static str {
+        match self {
+            LeftHand::AltATwice => "Ctrl+Enter\nAlt+A twice",
+            LeftHand::CmdShiftA => "Ctrl+Enter\nCmd+Shift+A",
+        }
+    }
+}
 
 /// What the Deny button says the keyboard shortcut is.
 ///
@@ -412,6 +460,9 @@ pub struct Guard {
     /// When `Alt+A` was pressed once, while that press still counts as the
     /// first of two. See [`APPROVE_CHORD`].
     alt_a_at: Option<Instant>,
+    /// Which chord the left hand approves with. [`LeftHand::HERE`] but in
+    /// tests.
+    left_hand: LeftHand,
 }
 
 impl Guard {
@@ -425,7 +476,13 @@ impl Guard {
     /// integration reports focus every frame — see [`intercept`] — this
     /// starting assumption only governs the first frame or two.
     pub fn new(now: Instant) -> Guard {
-        Guard { created_at: now, armed_at: Some(now), alt_a_at: None }
+        Guard::taking(now, LeftHand::HERE)
+    }
+
+    /// The same, approving with `left_hand`: how a test here judges the
+    /// other platform's chord.
+    pub fn taking(now: Instant, left_hand: LeftHand) -> Guard {
+        Guard { created_at: now, armed_at: Some(now), alt_a_at: None, left_hand }
     }
 
     /// The window can receive input again. Restart the clock.
@@ -574,14 +631,28 @@ impl Guard {
             // decides only on the second. A repeat is the first press still
             // held, so it is never the second. On the guard's clock like the
             // rest: `Alt+A` twice is as much a decision as `Ctrl+Enter`.
-            Some(Key::A) if alt_alone(modifiers) => match (open, keyboard) {
-                (true, Keyboard::Asking | Keyboard::Composing | Keyboard::Reading)
-                    if !repeat && self.pressed_alt_a_once(now) =>
-                {
-                    Action::Approve
+            Some(Key::A) if self.left_hand == LeftHand::AltATwice && alt_alone(modifiers) => {
+                match (open, keyboard) {
+                    (true, Keyboard::Asking | Keyboard::Composing | Keyboard::Reading)
+                        if !repeat && self.pressed_alt_a_once(now) =>
+                    {
+                        Action::Approve
+                    }
+                    _ => Action::Ignored,
                 }
-                _ => Action::Ignored,
-            },
+            }
+            // macOS's, which is one press. A repeat is that press still held,
+            // so it decides nothing more: the verdict is spent on the first.
+            Some(Key::A) if self.left_hand == LeftHand::CmdShiftA && control_shift(modifiers) => {
+                match (open, keyboard) {
+                    (true, Keyboard::Asking | Keyboard::Composing | Keyboard::Reading)
+                        if !repeat =>
+                    {
+                        Action::Approve
+                    }
+                    _ => Action::Ignored,
+                }
+            }
             // Every other approval, whichever key carries it. Judged after
             // the shut-guard arm above for Enter, and with its own shut check
             // for anything a later chord adds.
@@ -681,7 +752,8 @@ impl Guard {
     ) -> Action {
         let action = self.classify(event, modifiers, keyboard, now);
         if let egui::Event::Key { key, pressed: true, repeat, .. } = event {
-            let alt_a = *key == Key::A && alt_alone(modifiers);
+            let alt_a =
+                self.left_hand == LeftHand::AltATwice && *key == Key::A && alt_alone(modifiers);
             let counts = self.is_open(now) && keyboard != Keyboard::Watching;
             match (alt_a, *repeat) {
                 (true, true) => {}
@@ -719,6 +791,13 @@ fn alt_alone(m: Modifiers) -> bool {
     m.alt && !m.shift && !(m.ctrl || m.command || m.mac_cmd)
 }
 
+/// Command and Shift and nothing else: macOS's approval. Command in the
+/// guard's sense, which is Control too. See [`approves`] for why the three
+/// spellings are one modifier, and [`APPROVE_CHORD`] for the chord.
+fn control_shift(m: Modifiers) -> bool {
+    m.shift && !m.alt && (m.ctrl || m.command || m.mac_cmd)
+}
+
 /// Is this one of the two deliberate Enter chords that approve?
 ///
 /// Control *or* Shift, and in each case nothing else. Exact, not a
@@ -748,8 +827,8 @@ fn alt_alone(m: Modifiers) -> bool {
 /// for a single key — so any of them counts as Control being held, and the
 /// exactness that matters is that nothing else is.
 ///
-/// The third chord, `Alt+A` twice, is two presses and not a key and
-/// modifiers, so it is judged in [`Guard::classify`] and not here.
+/// The third chord, `Alt+A` twice or macOS's `Cmd+Shift+A`, differs by
+/// platform, so it is judged in [`Guard::classify`] and not here.
 fn approves(key: Key, m: Modifiers) -> bool {
     let control = m.ctrl || m.command || m.mac_cmd;
     match key {
@@ -1446,7 +1525,8 @@ mod tests {
                     break;
                 }
                 match part {
-                    "Ctrl" => wanted.ctrl = true,
+                    // One modifier with two names: see `approves`.
+                    "Ctrl" | "Cmd" => wanted.ctrl = true,
                     "Shift" => wanted.shift = true,
                     "Alt" => wanted.alt = true,
                     other => {
@@ -1477,15 +1557,19 @@ mod tests {
         // second press and not the first, and every combination the label
         // does not name is pressed twice as well, so that pressing it again
         // is not a way in either.
+        //
+        // Both platforms' Approve labels, each against its own rule, so the
+        // macOS one is held to it on a build that is not for macOS.
         let clock = Clock::new();
         let now = clock.at(5000);
 
-        for (label, decides) in [
-            (APPROVE_CHORD, Action::Approve),
-            (DENY_CHORD, Action::Deny),
-            (STREAM_CHORD, Action::Toggle(Toggle::Stream)),
-            (CLOSE_CHORD, Action::Toggle(Toggle::Close)),
-            (REVIEW_CHORD, Action::Toggle(Toggle::Review)),
+        for (left_hand, label, decides) in [
+            (LeftHand::AltATwice, LeftHand::AltATwice.approve_chord(), Action::Approve),
+            (LeftHand::CmdShiftA, LeftHand::CmdShiftA.approve_chord(), Action::Approve),
+            (LeftHand::HERE, DENY_CHORD, Action::Deny),
+            (LeftHand::HERE, STREAM_CHORD, Action::Toggle(Toggle::Stream)),
+            (LeftHand::HERE, CLOSE_CHORD, Action::Toggle(Toggle::Close)),
+            (LeftHand::HERE, REVIEW_CHORD, Action::Toggle(Toggle::Review)),
         ] {
             let chords = named(label);
             // Every key the label mentions, against every modifier
@@ -1508,7 +1592,7 @@ mod tests {
                             && m.alt == wanted.alt)
                             .then_some(*presses)
                     });
-                    let mut guard = Guard::new(clock.at(0));
+                    let mut guard = Guard::taking(clock.at(0), left_hand);
                     let decided: Vec<bool> = (0..presses.unwrap_or(2))
                         .map(|_| guard.judge(&press(key, m), m, Keyboard::Asking, now) == decides)
                         .collect();
@@ -1550,6 +1634,70 @@ mod tests {
             ],
             "the label on the Approve button is not the three chords it looks like"
         );
+        let control_shift = Modifiers { ctrl: true, shift: true, ..Modifiers::NONE };
+        assert_eq!(
+            named(LeftHand::CmdShiftA.approve_chord()),
+            vec![
+                (Key::Enter, Modifiers::CTRL, 1),
+                (Key::Enter, Modifiers::SHIFT, 1),
+                (Key::A, control_shift, 1),
+            ],
+            "the macOS label is not the three chords it looks like"
+        );
+    }
+
+    #[test]
+    fn on_macos_option_a_is_a_letter_and_cmd_shift_a_approves_once() {
+        // The report: on macOS each try at Alt+A twice typed an `å` into the
+        // note, because Option is how a Mac types one.
+        let clock = Clock::new();
+        let now = clock.at(5000);
+        let option = Modifiers::ALT;
+        let option_shift = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
+        let cmd_shift = Modifiers { mac_cmd: true, command: true, shift: true, ..Modifiers::NONE };
+        let cmd = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
+        // One press of A with `m` held, judged at `when`.
+        let a = |guard: &mut Guard, m: Modifiers, keyboard: Keyboard, when: Instant| {
+            guard.judge(&press(Key::A, m), m, keyboard, when)
+        };
+
+        // The letters reach the note field, and approve nothing however often.
+        for m in [option, option_shift] {
+            let mut guard = Guard::taking(clock.at(0), LeftHand::CmdShiftA);
+            for _ in 0..3 {
+                assert_eq!(a(&mut guard, m, Keyboard::Asking, now), Action::Passthrough);
+            }
+        }
+        // Cmd+A is the field's select-all, and stays it.
+        let mut guard = Guard::taking(clock.at(0), LeftHand::CmdShiftA);
+        assert_eq!(a(&mut guard, cmd, Keyboard::Asking, now), Action::Passthrough);
+
+        // One press decides, wherever there is a question and the guard is open.
+        for keyboard in [Keyboard::Asking, Keyboard::Composing, Keyboard::Reading] {
+            let mut guard = Guard::taking(clock.at(0), LeftHand::CmdShiftA);
+            assert_eq!(a(&mut guard, cmd_shift, keyboard, now), Action::Approve, "{keyboard:?}");
+        }
+        // And nowhere else: not while the guard is shut, not on a window
+        // with nothing to decide, and not by a held key repeating.
+        let mut guard = Guard::taking(clock.at(0), LeftHand::CmdShiftA);
+        let shut = clock.at(100);
+        assert_eq!(a(&mut guard, cmd_shift, Keyboard::Asking, shut), Action::Ignored);
+        assert_eq!(a(&mut guard, cmd_shift, Keyboard::Watching, now), Action::Ignored);
+        let held = egui::Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: true,
+            modifiers: cmd_shift,
+        };
+        assert_eq!(guard.judge(&held, cmd_shift, Keyboard::Asking, now), Action::Ignored);
+
+        // Everywhere else, Alt+A twice is still the chord.
+        let mut guard = Guard::taking(clock.at(0), LeftHand::AltATwice);
+        assert_eq!(a(&mut guard, option, Keyboard::Asking, now), Action::Ignored);
+        assert_eq!(a(&mut guard, option, Keyboard::Asking, now), Action::Approve);
+        let mut guard = Guard::taking(clock.at(0), LeftHand::AltATwice);
+        assert_eq!(a(&mut guard, cmd_shift, Keyboard::Asking, now), Action::Passthrough);
     }
 
     #[test]
